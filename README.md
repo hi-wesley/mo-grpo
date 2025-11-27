@@ -1,126 +1,145 @@
-# MO-GRPO for Machine Translation
+# Machine Translation with MO-GRPO
 
-This repo reproduces the multi-objective GRPO training recipe described in
-[Multi-Objective Group Relative Policy Optimization](https://arxiv.org/abs/2509.22047)
-and adapts it to machine translation. A base instruction-tuned decoder LLM (default:
-`meta-llama/Llama-3.2-3B-Instruct`) is fine-tuned against three reward signals:
+This repository adapts the **Multi-Objective Group Relative Policy Optimization** algorithm
+([paper](https://arxiv.org/abs/2509.22047)) to instruction-tuned decoder LLMs for
+machine translation. A learnable policy model is optimized against three simultaneous
+reward signals—BLEURT, readability, and a wrong-language penalty—using PPO-style
+updates with a frozen reference policy for sampling.
 
-* **BLEURT** for translation fidelity
-* **Readability** (jReadability for Japanese, TRank readability otherwise)
-* **Language validity** penalty when the answer is detected in the wrong language
+## Highlights
 
-The trainer forms groups of sampled translations per prompt (GRPO), normalizes every
-reward within the group, and updates the policy with a PPO-style objective that
-encourages outputs that score well on all rewards simultaneously.
+- **Configurable MT fine-tuning** via `MTMOGRPOConfig`, covering models, dataset
+  selection, prompt template, PPO hyperparameters, and logging.
+- **Group-sampled rewards**: every prompt spawns `group_size` translations from the
+  reference model, letting GRPO normalize multiple reward components per prompt.
+- **Reward suite**: BLEURT scores for adequacy, jReadability/TRank scores for fluency,
+  and a langdetect-based penalty to discourage responses in the wrong language.
+- **Complete training+serving loop**: utilities for dataset loading, reward computation,
+  log-prob evaluation, checkpointing, and an inference helper (`MTTranslator`) for
+  using saved checkpoints.
 
-## Repository structure
-
-```
-config.py                 Training hyperparameters (model, data, rewards, logging)
-data.py                   Dataset loading and prompt construction
-logprobs.py               Helper for computing response log-probabilities
-mo_grpo.py                Advantage computation for multi-objective GRPO
-rewards/                  BLEURT and readability reward implementations
-trainer.py                MachineTranslationMOGRPOTrainer class (core training loop)
-train_mt_mogrpo.py        CLI entry point for launching training
-serve.py                  Utility for loading checkpoints and running inference
-```
-
-## Requirements
-
-* Python 3.10+
-* CUDA-capable GPU with enough memory for the selected model size
-* Install Python deps:
-
-```bash
-pip install -r requirements.txt
-```
-
-Additional assets:
-
-* Download a BLEURT checkpoint (e.g. [`BLEURT-20`](https://github.com/google-research/bleurt)) and point
-  `BleurtScorer(checkpoint_path=...)` to it in `trainer.py`.
-* If you target non-Japanese languages, the TRank readability scorer downloads
-  `trokhymovych/TRank_readability` from Hugging Face automatically.
-
-## Data
-
-By default we fine-tune on `wmt14` (configurable). `MTMOGRPOConfig` accepts the
-dataset name, config, split, and column names. To use another HF dataset, update
-`dataset_name`, `dataset_config`, and the source/target column keys.
-
-Each sample is converted into a translation prompt via `config.prompt_template`, e.g.:
+## Repository layout
 
 ```
-Translate the following en into easily readable ja.
-{source sentence here}
+config.py                  MTMOGRPOConfig dataclass and defaults
+data.py                    Dataset loader + prompt builder using Hugging Face datasets
+mo_grpo.py                 Advantage computation for multi-objective GRPO
+logprobs.py                Computes response-only log-probs for PPO/GRPO
+rewards/                   BLEURT and readability reward wrappers
+trainer.py                 MachineTranslationMOGRPOTrainer (core training loop)
+train_mt_mogrpo.py         CLI entry point to launch training
+serve.py                   MTTranslator helper for inference from checkpoints
+requirements.txt           Python dependencies
+BLEURT-20/                 Bundled BLEURT-20 checkpoint (default reward path)
+checkpoints/               Example saved checkpoint (step-20) for reference
 ```
 
-## Training
+## Requirements & setup
 
-The simplest way to start training is to edit `train_mt_mogrpo.py` (or create your own
-script) and run:
+1. **Environment**: Python 3.10+ with CUDA-capable GPU recommended for the default
+   `meta-llama/Llama-3.2-3B-Instruct` model.
+2. **Install dependencies**:
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. **Hugging Face access**: make sure you have permission to download the chosen
+   base model and datasets.
+4. **BLEURT assets**: the repository already contains a `BLEURT-20/` directory (files
+   copied from lucadiliello/BLEURT-20). If you prefer another checkpoint, update
+   `BleurtScorer(checkpoint_path=...)` in `trainer.py`.
+
+## Data pipeline
+
+- `data.py` loads translation pairs from Hugging Face datasets using the values in
+  `MTMOGRPOConfig` (dataset name/config/split and language column keys).
+- Each source sentence is converted to a prompt through `config.prompt_template`.
+- Batches emitted by `make_dataloader` contain prompt/reference lists ready for the
+  trainer.
+
+Change the dataset or prompt style by editing the relevant fields in the config object.
+
+## Training workflow
+
+`MachineTranslationMOGRPOTrainer` in `trainer.py` orchestrates the pipeline:
+
+1. **Tokenizer and models**: loads the policy model and a frozen reference model,
+   sharing the tokenizer (pad token defaults to EOS if missing).
+2. **Group sampling** (`_sample_groups`): each prompt is tiled `group_size` times and
+   sampled via `ref_policy.generate` to produce multiple candidate translations.
+3. **Rewards**:
+   - BLEURT scores via `rewards/BleurtScorer` (numpy output to torch tensor).
+   - Readability scores from `ReadabilityScorer`: jReadability for Japanese targets,
+     TRank (`trokhymovych/TRank_readability`) otherwise.
+   - Language validity penalty computed with `langdetect`; wrong-language detections
+     subtract `lang_penalty`.
+4. **Multi-objective advantages**: `compute_mogrpo_advantages` normalizes each reward
+   dimension per prompt group, applies optional weights, and sums across rewards.
+5. **Policy optimization**:
+   - `compute_response_logprobs` evaluates log p(response | prompt) for both policy
+     and reference models, masking out prompt tokens.
+   - PPO-style loss with clipping, scaled by response length, plus a KL penalty to
+     discourage large deviations from the reference policy.
+   - Optimizer is AdamW using hyperparameters from the config; gradients are norm-clipped.
+6. **Logging and checkpoints**: running averages of rewards print every
+   `log_every` steps, and checkpoints (model + tokenizer + config snapshot) are written
+   to `output_dir/step-{k}/` every `save_every` steps (see `checkpoints/mt-mogrpo/step-20`
+   for layout).
+
+### Launching training
+
+`train_mt_mogrpo.py` demonstrates the canonical entry point:
 
 ```bash
 python train_mt_mogrpo.py
 ```
 
-Important knobs inside `MTMOGRPOConfig`:
+Edit the `MTMOGRPOConfig` arguments inside that file (or create your own script) to
+switch languages, datasets, steps, or reward weights. The configuration defaults to
+WMT14 English→Japanese with `group_size=8` and `max_train_steps=3000`.
 
-* `model_name` / `ref_model_name`: base policy and frozen reference LLMs
-* `batch_size`, `group_size`: prompts per batch and number of samples per prompt (G)
-* `reward_weights`: optional dict to reweight BLEURT/readability/lang penalty
-* `lang_penalty`: negative reward added when `langdetect` suggests the wrong language
-* `max_train_steps`, `log_every`, `save_every`: run length and logging cadence
+## Serving / inference
 
-During training the trainer:
+`serve.py` defines `MTTranslator`, which loads a saved checkpoint directory and exposes
+`translate(text, src_lang, tgt_lang, mode, max_new_tokens)`. Three prompt presets are
+available:
 
-1. Samples `group_size` completions per prompt from the frozen reference policy
-2. Scores each completion with BLEURT, readability, and language validity
-3. Normalizes rewards per prompt group and sums them into GRPO advantages
-4. Computes response log-probs for both current and reference policies
-5. Applies a PPO-style loss with clipping and a KL penalty, then updates the policy
+- `default`: High-quality, easy-to-read translation.
+- `high_readability`: Tailored for children / non-native speakers.
+- `literal`: Conservatively mirrors source structure.
 
-Checkpoints are written to `config.output_dir/step-{n}/` and include both the policy
-weights and tokenizer.
-
-## Serving / evaluation
-
-Use `serve.py` to load a trained checkpoint and generate translations with a few prompt
-presets:
+Example usage:
 
 ```bash
-python serve.py  # edits inside the file choose ckpt dir and test prompt
+python serve.py  # uses checkpoints/mt-mogrpo/step-3000 by default inside the file
 ```
 
-Or import `MTTranslator` in your own code:
+or embed in code:
 
 ```python
 from serve import MTTranslator
-
-translator = MTTranslator("checkpoints/mt-mogrpo/step-3000", device="cuda")
-print(translator.translate("Example sentence.", mode="high_readability"))
+translator = MTTranslator("checkpoints/mt-mogrpo/step-20", device="cuda")
+print(translator.translate("Example input.", mode="high_readability"))
 ```
 
-## Customizing rewards
+## Customizing rewards and objectives
 
-* **BLEURT**: swap in another checkpoint or metric by editing `rewards/bleurt_scorer.py`.
-* **Readability**: extend `ReadabilityScorer` if you need a different per-language
-  readability estimator.
-* **Language penalty**: adjust `lang_penalty` or replace `_compute_lang_valid_reward`
-  in `trainer.py` with your own heuristic or classifier.
+- **BLEURT**: Replace `BLEURT-20/` with another BLEURT checkpoint or implement a new
+  scorer in `rewards/bleurt_scorer.py`.
+- **Readability**: Extend `ReadabilityScorer` to plug in other language-specific
+  readability models.
+- **Language penalty**: Adjust `cfg.lang_penalty` or override
+  `_compute_lang_valid_reward` to use a classifier tailored to your target languages.
+- **Reward weights**: supply a `reward_weights` dict in `MTMOGRPOConfig` to emphasize
+  or down-weight specific signals.
 
-## Citation
+## References
 
-If you use this repo, please cite the original MO-GRPO paper:
+- **Algorithm**: [Multi-Objective Group Relative Policy Optimization](https://arxiv.org/abs/2509.22047)
+- **BLEURT**: `google-research/bleurt` and `lucadiliello/BLEURT-20`
+- **Readability models**: `jreadability` for Japanese; `trokhymovych/TRank_readability`
+  for other languages
+- **Language detection**: `langdetect`
 
-```
-@article{mogrpo2025,
-  title   = {Multi-Objective Group Relative Policy Optimization},
-  author  = {Author et al.},
-  journal = {arXiv preprint arXiv:2509.22047},
-  year    = {2025}
-}
-```
-
-And cite BLEURT, TRank/jReadability, or other external assets as appropriate.
+Please credit the original authors when publishing results using this codebase.

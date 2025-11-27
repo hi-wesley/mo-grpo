@@ -1,6 +1,5 @@
-from typing import Literal
-
 import torch
+from typing import Literal
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 
@@ -10,6 +9,7 @@ class MTTranslator:
         self.tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+
         self.model = AutoModelForCausalLM.from_pretrained(ckpt_dir).to(device)
         self.model.eval()
 
@@ -22,7 +22,7 @@ class MTTranslator:
         mode: Literal["default", "high_readability", "literal"] = "default",
         max_new_tokens: int = 128,
     ) -> str:
-        # Simple prompt variations for different "modes"
+        # Prompt variants
         if mode == "high_readability":
             instr = (
                 f"Translate the following {src_lang} text into {tgt_lang} that is "
@@ -50,23 +50,30 @@ class MTTranslator:
         input_ids = enc["input_ids"].to(self.device)
         attn = enc["attention_mask"].to(self.device)
 
+        # Greedy generation; force at least a few new tokens
         gen = self.model.generate(
             input_ids=input_ids,
             attention_mask=attn,
             max_new_tokens=max_new_tokens,
-            do_sample=True,
-            top_p=0.9,
-            temperature=0.7,
+            min_new_tokens=5,
+            do_sample=False,
+            num_beams=1,
             pad_token_id=self.tokenizer.pad_token_id,
         )
 
-        # decode only new tokens
-        prompt_len = input_ids.shape[1]
-        resp_ids = gen[0, prompt_len:]
-        return self.tokenizer.decode(resp_ids, skip_special_tokens=True).strip()
+        # Just decode EVERYTHING so we can see what the model is doing
+        full_text = self.tokenizer.decode(gen[0], skip_special_tokens=True).strip()
+        return full_text
 
 
 if __name__ == "__main__":
-    translator = MTTranslator("checkpoints/mt-mogrpo/step-3000")
-    src = "Over the past decade, our lives have changed through technology, with many working from home..."
-    print(translator.translate(src, mode="high_readability"))
+    translator = MTTranslator("checkpoints/mt-mogrpo/step-20")
+
+    while True:
+        text = input("EN: ").strip()
+        if not text:
+            break
+
+        print("JA (default):", translator.translate(text, src_lang="en", tgt_lang="ja", mode="default"))
+        print("JA (high_readability):", translator.translate(text, src_lang="en", tgt_lang="ja", mode="high_readability"))
+        print()

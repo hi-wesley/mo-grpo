@@ -27,10 +27,19 @@ class MachineTranslationMOGRPOTrainer:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
-        self.policy = AutoModelForCausalLM.from_pretrained(cfg.model_name).to(device)
-        self.ref_policy = AutoModelForCausalLM.from_pretrained(cfg.ref_model_name).to(
-            device
-        )
+        # Load models in float16 to save VRAM
+        self.policy = AutoModelForCausalLM.from_pretrained(
+            cfg.model_name,
+            torch_dtype=torch.float16,
+        ).to(device)
+
+        # (Optional but helpful) save some memory in backprop
+        self.policy.gradient_checkpointing_enable()
+
+        self.ref_policy = AutoModelForCausalLM.from_pretrained(
+            cfg.ref_model_name,
+            torch_dtype=torch.float16,
+        ).to(device)
         self.ref_policy.eval()
         for p in self.ref_policy.parameters():
             p.requires_grad = False
@@ -48,8 +57,8 @@ class MachineTranslationMOGRPOTrainer:
         self.iterator = iter(self.dataloader)
 
         # Rewards
-        # You'll need to download a BLEURT checkpoint and put its path here
-        self.bleurt = BleurtScorer(checkpoint_path="BLEURT-20")
+        # Run BLEURT on CPU to save GPU memory
+        self.bleurt = BleurtScorer(device="cpu")
         self.readability = ReadabilityScorer(cfg.target_lang, device=device)
 
         os.makedirs(cfg.output_dir, exist_ok=True)
@@ -281,12 +290,25 @@ class MachineTranslationMOGRPOTrainer:
         self._save_checkpoint(step)
 
     def _save_checkpoint(self, step: int):
+        """
+        Save the HF model + tokenizer + our training config.
+
+        IMPORTANT: do NOT overwrite the model's own config.json.
+        We store our MO-GRPO training settings separately as
+        training_config.json so AutoModelForCausalLM.from_pretrained
+        can still recognize the checkpoint.
+        """
+        import json
+
         path = os.path.join(self.cfg.output_dir, f"step-{step}")
         os.makedirs(path, exist_ok=True)
+
+        # Save model + tokenizer in the standard HF way
         self.policy.save_pretrained(path)
         self.tokenizer.save_pretrained(path)
-        with open(os.path.join(path, "config.json"), "w", encoding="utf-8") as f:
-            import json
 
-            json.dump(asdict(self.cfg), f, ensure_ascii=False, indent=2)
+        # Save our RL training config under a different name
+        with open(os.path.join(path, "training_config.json"), "w", encoding="utf-8") as f:
+            json.dump(self.cfg.to_dict(), f, ensure_ascii=False, indent=2)
+
         print(f"Saved checkpoint to {path}")

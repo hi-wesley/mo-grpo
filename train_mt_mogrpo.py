@@ -3,15 +3,9 @@ from trainer import MachineTranslationMOGRPOTrainer
 
 
 def main():
-    cfg = MTMOGRPOConfig(
-        # override here if you want
-        model_name="meta-llama/Llama-3.2-3B-Instruct",
-        dataset_name="wmt14",
-        dataset_config="de-en",  # or "en-ja", "en-zh" etc.
-        source_lang="en",
-        target_lang="ja",
-        max_train_steps=3000,
-    )
+    # Use whatever defaults you defined in config.py
+    # (model_name, dataset_name, dataset_config, source_lang, target_lang, etc.)
+    cfg = MTMOGRPOConfig()
 
     trainer = MachineTranslationMOGRPOTrainer(cfg, device="cuda")
     trainer.train()

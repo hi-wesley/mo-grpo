@@ -20,8 +20,24 @@ class JapaneseReadabilityScorer:
         pass
 
     def score(self, texts: List[str]) -> np.ndarray:
-        # jreadability works per-string; we vectorize over batch
-        scores = [compute_readability(t) for t in texts]
+        # jreadability throws ZeroDivisionError on empty / sentence-less text,
+        # so we guard against that and give such cases a low readability score.
+        scores = []
+        for t in texts:
+            text = (t or "").strip()
+            if not text:
+                # Completely empty output -> treat as very hard to read
+                scores.append(0.0)
+                continue
+            try:
+                s = compute_readability(text)
+            except ZeroDivisionError:
+                # jreadability couldn't find any sentences -> penalize
+                s = 0.0
+            except Exception:
+                # Any other weird parsing issue -> be safe, give low score
+                s = 0.0
+            scores.append(s)
         return np.asarray(scores, dtype="float32")
 
 

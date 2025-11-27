@@ -5,7 +5,7 @@ from typing import Dict, Optional
 @dataclass
 class MTMOGRPOConfig:
     # Base and reference models (decoder-only LLMs)
-    model_name: str = "meta-llama/Llama-3.2-3B-Instruct"
+    model_name: str = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     ref_model_name: Optional[str] = None  # if None, use model_name snapshot as ref
 
     # Languages
@@ -13,7 +13,7 @@ class MTMOGRPOConfig:
     target_lang: str = "ja"  # "zh" for Chinese, etc.
 
     # Data
-    dataset_name: str = "wmt14"      # or your internal dataset
+    dataset_name: str = "Helsinki-NLP/opus-100"
     dataset_config: str = "en-ja"    # adjust to your pair
     train_split: str = "train"
     text_column_src: str = "translation.en"
@@ -30,11 +30,11 @@ class MTMOGRPOConfig:
     weight_decay: float = 0.1
     adam_beta1: float = 0.9
     adam_beta2: float = 0.99
-    batch_size: int = 4          # prompts per batch (before grouping)
-    group_size: int = 8          # G in the paper
+    batch_size: int = 1          # prompts per batch (before grouping)
+    group_size: int = 2          # G in the paper
     num_train_epochs: int = 3
-    max_train_steps: int = 3000  # or computed from epochs
-    max_new_tokens: int = 128
+    max_train_steps: int = 20  # or computed from epochs
+    max_new_tokens: int = 64
 
     # Sampling config
     temperature: float = 0.7
